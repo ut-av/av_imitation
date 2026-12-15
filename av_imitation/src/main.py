@@ -12,15 +12,22 @@ from tqdm import tqdm
 import numpy as np
 from dataloader import get_dataloader, AVDataset
 from models import CNN, MLP, Transformer
-import ray
 
 def get_data_dir():
     import os
     return '/data' if os.path.exists('/data') else os.path.expanduser('~/roboracer_ws/data')
 
 import pandas as pd
-from ray import tune
-from ray import train as ray_train
+try:
+    import ray
+    from ray import tune
+    from ray import train as ray_train
+    HAS_RAY = True
+except ImportError:
+    ray = None
+    tune = None
+    ray_train = None
+    HAS_RAY = False
 
 def compute_dataset_stats(dataloader):
     """
@@ -457,7 +464,7 @@ def train(args):
         writer.add_scalar('Loss/val', avg_val_loss, epoch)
 
         # Ray Tune Reporting
-        if ray.is_initialized():
+        if HAS_RAY and ray.is_initialized():
              # We report loss to Ray Tune. 
              # Note: logic should handle if not in a session, but ray.train.report checks internally or raises error.
              try:
@@ -596,6 +603,8 @@ if __name__ == '__main__':
     args = parser.parse_args()
 
     if args.ray_grid_search:
+        if not HAS_RAY:
+            raise RuntimeError("Ray is not installed; install `ray[tune]` to use --ray-grid-search.")
         # Ray Grid Search Mode
         print(f"Starting Ray Grid Search with params: {args.ray_grid_search}")
         
