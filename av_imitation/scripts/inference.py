@@ -1,15 +1,10 @@
 #!/usr/bin/env python3
 """
-ROS2 Humble inference node for running ONNX imitation learning models on Jetson Orin.
+LEGACY ROS2 Humble inference node (superseded by ``av_imitation.src.play``).
 
-This node:
-- Subscribes to camera images
-- Maintains a history of frames for temporal context
-- Runs the ONNX model to predict steering and throttle actions
-- Publishes the predicted actions as AckermannDriveStamped messages
-
-Usage:
-    ros2 run av_imitation inference --ros-args -p model_path:=/path/to/model.onnx
+Kept only for backwards compatibility with Humble ``/camera/image_raw`` +
+``ackermann_msgs/AckermannDriveStamped`` stacks. Use ``ros2 run av_imitation play``
+for the active Jazzy pipeline (``/camera_0/image_raw``, ``AckermannCurvatureDriveMsg``).
 """
 
 import os

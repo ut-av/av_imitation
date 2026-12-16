@@ -10,8 +10,12 @@ import torch.optim as optim
 from torch.utils.tensorboard import SummaryWriter
 from tqdm import tqdm
 import numpy as np
-from dataloader import get_dataloader, AVDataset
-from models import CNN, MLP, Transformer
+try:
+    from av_imitation.src.dataloader import get_dataloader, AVDataset
+    from av_imitation.src.models import CNN, MLP, Transformer
+except ImportError:
+    from dataloader import get_dataloader, AVDataset
+    from models import CNN, MLP, Transformer
 
 def get_data_dir():
     import os
@@ -163,8 +167,12 @@ def train(args):
     print(f"Estimated memory per sample: {sample_mem_est / 1024**2:.2f} MB")
     print(f"Estimated memory per batch (batch_size={args.batch_size}): {batch_mem_est / 1024**2:.2f} MB")
     
-    # Target Memory Limit for Data Loading Buffers (e.g. 90GB)
-    MEMORY_LIMIT_GB = 90
+    # Derive safe data-loader memory budget from host RAM (capped at 75% of RAM, min 2 GB)
+    try:
+        total_ram_gb = (os.sysconf('SC_PHYS_PAGES') * os.sysconf('SC_PAGE_SIZE')) / (1024 ** 3)
+        MEMORY_LIMIT_GB = max(2, min(90, int(total_ram_gb * 0.75)))
+    except (AttributeError, ValueError):
+        MEMORY_LIMIT_GB = 8
     MEMORY_LIMIT_BYTES = MEMORY_LIMIT_GB * 1024**3
     
     # Total Buffer Memory ~= (num_workers * prefetch_factor * batch_size_memory)
@@ -350,7 +358,14 @@ def train(args):
         act_mean_stats = stats_cache['action_mean']
         act_std_stats = stats_cache['action_std']
     else:
-        mean_stats, std_stats, act_mean_stats, act_std_stats = compute_dataset_stats(train_loader)
+        # Compute stats over the un-oversampled training split so turn oversampling
+        # does not skew cached mean/std normalization statistics.
+        stats_loader = (
+            get_dataloader(metadata_file, split='train', batch_size=args.batch_size, shuffle=False, **val_dl_kwargs, dataset_data=dataset_data)
+            if args.oversample
+            else train_loader
+        )
+        mean_stats, std_stats, act_mean_stats, act_std_stats = compute_dataset_stats(stats_loader)
         print(f"Caching dataset statistics to: {stats_cache_path}")
         stats_cache = {
             'mean': mean_stats,

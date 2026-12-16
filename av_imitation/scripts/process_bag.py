@@ -1,3 +1,10 @@
+"""
+LEGACY CLI bag processor (superseded by ``av_imitation.webapp.app``).
+
+Writes older per-sample ``targets.json`` outputs rather than the dataset JSON
+schema expected by ``AVDataset`` and ``src/main.py``.
+"""
+
 import argparse
 import os
 import json

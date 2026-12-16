@@ -804,8 +804,40 @@ def cancel_processing(bag_name):
     job['cancel_flag'] = True
     return jsonify({"status": "cancellation_requested"})
 
+def _load_bag_cuts(bag_name, raw_bag_path=None):
+    """Load saved cuts from <bag>.json, falling back to L1 default cuts if absent."""
+    meta_path = os.path.join(PROCESSED_DIR, f"{bag_name}.json")
+    if os.path.exists(meta_path):
+        try:
+            with open(meta_path, 'r') as f:
+                user_meta = json.load(f)
+            if 'cuts' in user_meta and isinstance(user_meta['cuts'], list):
+                return user_meta['cuts']
+        except Exception as e:
+            print(f"Warning: failed to read cuts from {meta_path}: {e}")
+    if raw_bag_path and os.path.exists(raw_bag_path):
+        try:
+            return generate_default_cuts(raw_bag_path)
+        except Exception as e:
+            print(f"Warning: failed to generate default cuts for {raw_bag_path}: {e}")
+    return []
+
+
+def _is_time_cut(t_sec, cuts):
+    """Return True if timestamp t_sec falls within any [start, end] cut interval."""
+    for cut in cuts:
+        start = cut.get('start')
+        end = cut.get('end')
+        if start is not None and end is not None and start <= t_sec <= end:
+            return True
+    return False
+
+
 def run_processing(bag_name, bag_path, output_dir, options):
     print(f"Starting processing for {bag_path} with options {options}")
+    cuts = _load_bag_cuts(bag_name, bag_path)
+    if cuts:
+        print(f"Applying {len(cuts)} cut interval(s) for {bag_name}")
     reader = SequentialReader()
     storage_options = StorageOptions(uri=bag_path, storage_id='sqlite3')
     converter_options = ConverterOptions(input_serialization_format='cdr', output_serialization_format='cdr')
@@ -843,6 +875,7 @@ def run_processing(bag_name, bag_path, output_dir, options):
     msg_type_compressed = get_message('sensor_msgs/msg/CompressedImage')
     
     count = 0
+    skipped_cuts = 0
     while reader.has_next():
         # Check cancellation
         if processing_jobs[bag_name]['cancel_flag']:
@@ -852,6 +885,13 @@ def run_processing(bag_name, bag_path, output_dir, options):
 
         (topic, data, t) = reader.read_next()
         t_sec = (t - metadata.starting_time.nanoseconds) / 1e9
+        if _is_time_cut(t_sec, cuts):
+            skipped_cuts += 1
+            processed_progress_count = count + skipped_cuts
+            processing_jobs[bag_name]['current'] = processed_progress_count
+            if image_count > 0:
+                processing_jobs[bag_name]['progress'] = (processed_progress_count / image_count) * 100
+            continue
         
         try:
             cv_img = None
@@ -883,7 +923,7 @@ def run_processing(bag_name, bag_path, output_dir, options):
         except Exception as e:
             print(f"Error processing frame: {e}")
             
-    print(f"Finished processing {count} frames")
+    print(f"Finished processing {count} frames (skipped {skipped_cuts} cut frames)")
     
     # Regenerate telemetry
     try:
@@ -1016,6 +1056,11 @@ def generate_dataset_thread(job_id, selected_bags, dataset_name, history_rate, h
             
             image_times = np.array(image_times)
             
+            # Load L1 / user-edited cuts for this bag so excluded intervals are omitted
+            # even when cuts were modified after initial frame extraction.
+            raw_bag_path = os.path.join(BAG_DIR, bag_name)
+            cuts = _load_bag_cuts(bag_name, raw_bag_path)
+
             # Generate samples
             hist_interval = 1.0 / history_rate
             fut_interval = 1.0 / future_rate
@@ -1024,6 +1069,8 @@ def generate_dataset_thread(job_id, selected_bags, dataset_name, history_rate, h
             num_fut = int(future_duration * future_rate)
             
             for curr_t in image_times:
+                if _is_time_cut(curr_t, cuts):
+                    continue
                 # Current image
                 curr_img_name = f"{curr_t:.6f}.jpg"
                 
@@ -1055,6 +1102,9 @@ def generate_dataset_thread(job_id, selected_bags, dataset_name, history_rate, h
                 
                 for k in range(1, num_fut + 1):
                     target_t = curr_t + k * fut_interval
+                    if _is_time_cut(target_t, cuts):
+                        valid_sample = False
+                        break
                     
                     idx = (np.abs(telemetry_times - target_t)).argmin()
                     closest_t = telemetry_times[idx]
@@ -1288,23 +1338,19 @@ def convert_to_onnx():
             meta = json.load(f)
             
         # Extract params
-        model_type = meta.get('model', 'cnn') # 'model' key in main.py, 'model_type' in script? main.py saves 'model'
+        model_type = meta.get('model_type') or meta.get('model', 'cnn')
         # Check inferred from name if missing
         if 'model' not in meta and 'model_type' not in meta:
              parts = experiment_name.split('_')
              if len(parts) >= 3 and parts[2] in ['cnn', 'mlp', 'transformer']:
                  model_type = parts[2]
         
-        # We need input dims. main.py saves them?
-        # main.py saves: history_rate, future_rate, model, etc.
-        # It DOES NOT seem to save input_channels explicitely in the simple metadata dict shown in earlier logs?
-        # Let's assume it does or we can infer from dataset.
-        
         input_channels = meta.get('input_channels')
         output_steps = meta.get('output_steps', meta.get('future_frames'))
+        history_frames = meta.get('history_frames')
         
         # If missing, try to load from dataset metadata
-        if not input_channels or not output_steps:
+        if not input_channels or not output_steps or not history_frames:
              dataset_name = meta.get('dataset')
              if dataset_name:
                  dataset_dir = os.path.join(DATA_DIR, 'rosbags_processed/datasets')
@@ -1312,21 +1358,23 @@ def convert_to_onnx():
                  if os.path.exists(ds_meta_path):
                      with open(ds_meta_path, 'r') as f:
                          ds_data = json.load(f)
-                         # Infer
+                         ds_params = ds_data.get('parameters', {})
                          samples = ds_data.get('samples', [])
                          if samples:
                              s = samples[0]
                              n_history = len(s.get('history_images', []))
+                             if not history_frames:
+                                 history_frames = n_history + 1
                              if not input_channels:
-                                 input_channels = (n_history + 1) * 3
+                                 input_channels = 1 if ds_params.get('channels') == 'gray' else 3
                              if not output_steps:
                                  output_steps = len(s.get('future_actions', []))
         
-        if not input_channels: input_channels = 3 # Default fallback? Bad idea.
+        if not input_channels: input_channels = 3
         if not output_steps: output_steps = 10
+        if not history_frames: history_frames = 1
         
         dropout = meta.get('dropout', 0.1)
-        history_frames = meta.get('history_frames', 1)
         # Fix history_frames if it's 1 but we used N history images causing Channels to be large?
         # If input_channels > 3, we know history matches.
         
@@ -1491,12 +1539,16 @@ def run_inference():
                 if mean_np is not None:
                      images = (images - mean_np) / std_np
                 
-                # Preprocess for ONNX: Flatten T into C -> (B, T*C, H, W)
-                B, T, C, H, W = images.shape
-                images_flat = images.reshape(B, T*C, H, W)
+                # Transformer ONNX expects 5D (B, T, C, H, W); CNN/MLP expect 4D (B, T*C, H, W)
+                input_shape = ort_session.get_inputs()[0].shape
+                if len(input_shape) == 5:
+                    ort_input = images.astype(np.float32)
+                else:
+                    B, T, C, H, W = images.shape
+                    ort_input = images.reshape(B, T * C, H, W).astype(np.float32)
                 
                 # Run Inference
-                ort_inputs = {input_name: images_flat}
+                ort_inputs = {input_name: ort_input}
                 outputs = ort_session.run(None, ort_inputs)[0] # (B, T_out, 2)
                 
                 # Un-scale predictions if needed
@@ -1525,7 +1577,7 @@ def run_inference():
                  return jsonify({'error': 'Model file not found'}), 404
                  
             # Initialize Model
-            model_type = train_meta.get('model', 'cnn')
+            model_type = train_meta.get('model_type') or train_meta.get('model', 'cnn')
             # Extract architecture params from training metadata if available, else infer/default
             # main.py infers T and C from data. We need them here.
             # We can get them from the first batch of dataloader.
@@ -1636,7 +1688,8 @@ def run_inference():
 
 def main():
     rclpy.init()
-    app.run(host='0.0.0.0', port=5000, debug=True)
+    debug = os.environ.get('FLASK_DEBUG', '').lower() in ('1', 'true', 'yes')
+    app.run(host='0.0.0.0', port=5000, debug=debug)
 
 if __name__ == '__main__':
     main()

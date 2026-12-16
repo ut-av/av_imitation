@@ -183,15 +183,14 @@ class ModelPlayer(Node):
         inputs_changed = (self.last_process_time != self.last_inference_input_timestamp)
         
         if inputs_changed or self.current_prediction is None:
-            # Stack frames in channel dimension: (T*C, H, W)
-            # deque to list -> stack -> (n_frames, 3, H, W) -> reshape/concatenation
-            # We want to concatenate along channel dimension
-            # history[0] is (3, H, W), history[1] is (3, H, W)
-            # concatenate -> (3*n_frames, H, W)
-            stacked_img = np.concatenate(list(self.history), axis=0)
-            
-            # Add batch dimension (1, C_total, H, W)
-            input_tensor = stacked_img[np.newaxis, ...]
+            input_rank = len(self.ort_session.get_inputs()[0].shape)
+            if input_rank == 5:
+                # Transformer ONNX expects 5D: (B, T, C, H, W)
+                input_tensor = np.stack(list(self.history), axis=0)[np.newaxis, ...].astype(np.float32)
+            else:
+                # CNN/MLP ONNX expects flattened 4D: (B, T*C, H, W)
+                stacked_img = np.concatenate(list(self.history), axis=0)
+                input_tensor = stacked_img[np.newaxis, ...].astype(np.float32)
             
             # Inference
             try:

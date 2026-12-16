@@ -53,17 +53,16 @@ def load_dataset_metadata(dataset_name: str) -> dict:
         sample = samples[0]
         # Number of history images + current image = total frames
         num_history = len(sample.get('history_images', []))
-        # Input channels = (history + 1 current) * 3 RGB channels
-        result['input_channels'] = (num_history + 1) * 3
-        # Future frames = number of future actions
-        result['future_frames'] = len(sample.get('future_actions', []))
-        
-        # Get framerate from parameters
         parameters = data.get('parameters', {})
         if 'history_rate' not in parameters:
             raise RuntimeError("history_rate not set")
         if 'future_rate' not in parameters:
             raise RuntimeError("future_rate not set")
+        per_frame_channels = 1 if parameters.get('channels') == 'gray' else 3
+        result['input_channels'] = per_frame_channels
+        result['history_frames'] = num_history + 1
+        # Future frames = number of future actions
+        result['future_frames'] = len(sample.get('future_actions', []))
         result['history_rate'] = parameters['history_rate']
         result['future_rate'] = parameters['future_rate']
         
@@ -169,7 +168,7 @@ def export_to_onnx(
             weights_path = os.path.join(experiment_dir, 'models', 'best_model.pth')
     
     # Use metadata values as defaults, allow command-line overrides
-    model_type = model_type or metadata.get('model_type')
+    model_type = model_type or metadata.get('model_type') or metadata.get('model')
     input_channels = input_channels or metadata.get('input_channels')
     future_frames = metadata.get('future_frames')
     input_height = input_height or metadata.get('input_height', 240)
