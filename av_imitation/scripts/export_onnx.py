@@ -267,6 +267,11 @@ def export_to_onnx(
     output_path = os.path.expanduser(output_path)
     os.makedirs(os.path.dirname(output_path) or '.', exist_ok=True)
     
+    # PyTorch TransformerEncoder uses ops (e.g., aten::unflatten / SDPA) unsupported in opset < 14
+    if model_type == 'transformer' and opset_version < 14:
+        print(f"Adjusting ONNX opset version from {opset_version} to 14 for transformer export")
+        opset_version = 14
+
     # Export to ONNX
     print(f"Exporting to ONNX (opset version {opset_version})...")
     torch.onnx.export(
