@@ -1005,11 +1005,11 @@
                             <div style="background: #2c2c2c; padding: 1rem; border-radius: 4px; grid-column: span 2;">
                                 <h4 style="margin-bottom: 0.5rem;">Filters</h4>
                                 <div style="display: flex; gap: 1.5rem;">
-                                    <label><input type="checkbox" v-model="options.canny"> Canny Edge</label>
+                                    <label style="color: #888; cursor: not-allowed;" title="Canny Edge is not supported during play.py ONNX inference"><input type="checkbox" v-model="options.canny" disabled> Canny Edge (not supported in play.py inference)</label>
                                     <div style="display: flex; flex-direction: column; gap: 0.5rem;">
 
                                     </div>
-                                    <label><input type="checkbox" v-model="options.depth"> Depth</label>
+                                    <label style="color: #888; cursor: not-allowed;" title="Depth is a placeholder gradient only and disabled"><input type="checkbox" v-model="options.depth" disabled> Depth (placeholder only — disabled)</label>
                                 </div>
                             </div>
                             <div style="margin-top: 1rem; display: flex; align-items: center; justify-content: space-between;">
