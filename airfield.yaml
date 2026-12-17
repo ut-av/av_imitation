@@ -9,6 +9,7 @@ name: av_imitation
 # training, ONNX export and inference running on the CPU or failing outright.
 dependencies:
 - torch
+- onnx
 - onnxruntime
 - tensorboard
 source_path: .
