@@ -31,6 +31,7 @@ setup(
     entry_points={
         'console_scripts': [
             'start_webapp = av_imitation.webapp.app:main',
+            'train = av_imitation.src.main:main',
             'process_bag = av_imitation.scripts.process_bag:main',
             'export_onnx = av_imitation.scripts.export_onnx:main',
             'inference = av_imitation.scripts.inference:main',

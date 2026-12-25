@@ -108,16 +108,18 @@ const FrameDB = {
         return new Promise((resolve, reject) => {
             const tx = this.db.transaction([this.storeName], 'readonly');
             const store = tx.objectStore(this.storeName);
-            const request = store.getAll(); // This might be heavy for large DBs, but simple for now
-
-            request.onsuccess = () => {
-                let size = 0;
-                if (request.result) {
-                    request.result.forEach(item => {
-                        if (item.blob) size += item.blob.size;
-                    });
+            let size = 0;
+            const request = store.openCursor();
+            request.onsuccess = (e) => {
+                const cursor = e.target.result;
+                if (cursor) {
+                    if (cursor.value && cursor.value.blob) {
+                        size += cursor.value.blob.size;
+                    }
+                    cursor.continue();
+                } else {
+                    resolve(size);
                 }
-                resolve(size);
             };
             request.onerror = (e) => reject(e.target.error);
         });
@@ -271,12 +273,20 @@ createApp({
             }
         };
 
+        const revokeFrameCacheUrls = () => {
+            for (const url of frameCache.value.values()) {
+                if (url && typeof url === 'string' && url.startsWith('blob:')) {
+                    URL.revokeObjectURL(url);
+                }
+            }
+            frameCache.value.clear();
+        };
+
         const clearCache = async () => {
             if (confirm("Are you sure you want to clear the cache?")) {
                 await FrameDB.clear();
                 await updateCacheSize();
-                // Also clear memory cache if we are clearing everything
-                frameCache.value.clear();
+                revokeFrameCacheUrls();
             }
         };
 
@@ -413,7 +423,7 @@ createApp({
             const controller = new AbortController();
             preloadController.value = controller;
 
-            frameCache.value.clear();
+            revokeFrameCacheUrls();
             frameTimestamps.value = [];
             bufferingProgress.value = 0;
 
@@ -699,6 +709,9 @@ createApp({
             event.stopPropagation();
             event.preventDefault();
 
+            // Snapshot BEFORE mutation so Undo restores pre-drag state
+            pushHistory();
+
             // Initiate drag mode
             isDraggingHandle.value = true;
             draggedCutIndex.value = index;
@@ -862,7 +875,7 @@ createApp({
             if (preloadController.value) {
                 preloadController.value.abort();
             }
-            frameCache.value.clear();
+            revokeFrameCacheUrls();
             bufferingProgress.value = 0;
 
             try {
@@ -871,9 +884,16 @@ createApp({
                 duration.value = data.info.duration;
                 startTime.value = data.info.start_time;
 
+                if (Array.isArray(data.default_cuts)) {
+                    originalCuts.value = JSON.parse(JSON.stringify(data.default_cuts));
+                } else {
+                    const bagInList = bags.value.find(b => b.name === bag.name);
+                    originalCuts.value = (bagInList && bagInList.cuts) ? JSON.parse(JSON.stringify(bagInList.cuts)) : [];
+                }
+
                 if (data.user_meta) {
                     description.value = data.user_meta.description || "";
-                    cuts.value = data.user_meta.cuts || [];
+                    cuts.value = Array.isArray(data.user_meta.cuts) ? data.user_meta.cuts : JSON.parse(JSON.stringify(originalCuts.value));
                     tags.value = data.user_meta.tags || [];
                 } else {
                     // If no user meta, maybe we have default cuts from backend?
@@ -1118,6 +1138,10 @@ createApp({
 
         // Keyboard shortcuts
         window.addEventListener('keydown', (e) => {
+            const tag = e.target && e.target.tagName;
+            if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || (e.target && e.target.isContentEditable)) {
+                return;
+            }
             if (!currentBag.value) return;
 
             if (e.code === 'Space') {
@@ -1161,8 +1185,6 @@ createApp({
         // Global mouseup to end handle dragging
         window.addEventListener('mouseup', () => {
             if (isDraggingHandle.value) {
-                // Save history at the end of drag
-                pushHistory();
                 isDraggingHandle.value = false;
                 draggedCutIndex.value = -1;
                 draggedHandleType.value = null;
@@ -1295,6 +1317,7 @@ createApp({
             const payload = {
                 bag_name: targetBag,
                 options: {
+                    resize: !!options.value.resize,
                     channels: options.value.channels,
                     canny: options.value.canny,
                     depth: options.value.depth
@@ -1341,9 +1364,59 @@ createApp({
 
 
         const isBatchProcessing = ref(false);
+        const batchCancelRequested = ref(false);
         const batchProgress = ref(0);
         const batchTotal = ref(0);
         const batchCurrent = ref(0);
+
+        const cancelBatchProcessing = () => {
+            batchCancelRequested.value = true;
+            cancelProcessing();
+        };
+
+        const runBatchProcessing = async (bagsList) => {
+            isBatchProcessing.value = true;
+            batchCancelRequested.value = false;
+            batchTotal.value = bagsList.length;
+            batchCurrent.value = 0;
+            batchProgress.value = 0;
+
+            let processedCount = 0;
+            for (const bagName of bagsList) {
+                if (batchCancelRequested.value) break;
+                batchCurrent.value = processedCount + 1;
+                batchProgress.value = (processedCount / batchTotal.value) * 100;
+                processingStatus.value = `Batch: Processing ${bagName} (${processedCount + 1}/${bagsList.length})...`;
+
+                const started = await startProcessing(bagName, true);
+                if (started) {
+                    while (isProcessing.value) {
+                        await new Promise(r => setTimeout(r, 500));
+                    }
+                }
+                processedCount++;
+            }
+
+            batchProgress.value = 100;
+            isBatchProcessing.value = false;
+            await fetchProcessedBags();
+            if (batchCancelRequested.value) {
+                processingStatus.value = `Batch stopped after ${processedCount} bag(s).`;
+            } else {
+                processingStatus.value = `Batch complete! Processed ${processedCount} bag(s).`;
+            }
+        };
+
+        const processAllBags = async () => {
+            if (isProcessing.value || isBatchProcessing.value) return;
+            const bagsList = bags.value.map(b => b.name);
+            if (bagsList.length === 0) {
+                alert("No bags available to process.");
+                return;
+            }
+            if (!confirm(`Process all ${bagsList.length} bags with the current options?`)) return;
+            await runBatchProcessing(bagsList);
+        };
 
         const reprocessAll = async () => {
             if (isProcessing.value) return;
@@ -1527,7 +1600,7 @@ createApp({
         const availableResolutions = computed(() => {
             const resolutions = new Set();
             processedBags.value.forEach(pBag => {
-                if (pBag.options.resize) {
+                if (pBag.options && Array.isArray(pBag.options.resolution) && pBag.options.resolution.length === 2) {
                     resolutions.add(`${pBag.options.resolution[0]}x${pBag.options.resolution[1]}`);
                 } else {
                     resolutions.add("Original");
@@ -1541,7 +1614,7 @@ createApp({
                 // Resolution
                 if (filterResolution.value) {
                     let res = "Original";
-                    if (pBag.options.resize) {
+                    if (pBag.options && Array.isArray(pBag.options.resolution) && pBag.options.resolution.length === 2) {
                         res = `${pBag.options.resolution[0]}x${pBag.options.resolution[1]}`;
                     }
                     if (res !== filterResolution.value) return false;
@@ -1590,6 +1663,15 @@ createApp({
         const deselectAllVisible = () => {
             const visiblePaths = new Set(filteredProcessedBags.value.map(b => b.path));
             selectedProcessedBags.value = selectedProcessedBags.value.filter(b => !visiblePaths.has(b.path));
+        };
+
+        const toggleProcessedBagSelection = (pBag) => {
+            const idx = selectedProcessedBags.value.findIndex(b => b.path === pBag.path);
+            if (idx >= 0) {
+                selectedProcessedBags.value.splice(idx, 1);
+            } else {
+                selectedProcessedBags.value.push(pBag);
+            }
         };
 
         const generateDataset = async () => {
@@ -2003,8 +2085,19 @@ createApp({
                 return { labels, histogram };
             };
 
-            const velData = createHistogramData(stats.velocities, 50, -0.1, 2.1);
-            const curData = createHistogramData(stats.curvatures, 50, -1.1, 1.1);
+            const computeRange = (arr, defaultMin, defaultMax) => {
+                let mn = defaultMin, mx = defaultMax;
+                for (let i = 0; i < arr.length; i++) {
+                    if (arr[i] < mn) mn = arr[i];
+                    if (arr[i] > mx) mx = arr[i];
+                }
+                const pad = 0.05 * (mx - mn || 1);
+                return [mn === defaultMin ? mn : mn - pad, mx === defaultMax ? mx : mx + pad];
+            };
+            const [velMin, velMax] = computeRange(stats.velocities, -0.2, 2.2);
+            const [curMin, curMax] = computeRange(stats.curvatures, -1.5, 1.5);
+            const velData = createHistogramData(stats.velocities, 50, velMin, velMax);
+            const curData = createHistogramData(stats.curvatures, 50, curMin, curMax);
 
             const commonOptions = {
                 responsive: true,
@@ -2061,6 +2154,15 @@ createApp({
         const inferenceStatus = ref("");
         const isConvertingOnnx = ref(false);
 
+        watch(selectedExperiment, (newVal, oldVal) => {
+            if (newVal && oldVal && newVal.name === oldVal.name) {
+                return;
+            }
+            isInferencePlaying.value = false;
+            inferenceResult.value = null;
+            inferenceStatus.value = "";
+        });
+
         const fetchExperiments = async () => {
             try {
                 const res = await fetch('/api/experiments');
@@ -2089,9 +2191,13 @@ createApp({
                     alert("Conversion failed: " + data.error);
                     inferenceStatus.value = "Conversion failed.";
                 } else {
-                    alert("Conversion successful! Please refresh experiments list.");
-                    inferenceStatus.value = "Conversion successful.";
-                    fetchExperiments();
+                    const extra = data.parity_max_abs_diff != null
+                        ? ` (opset ${data.opset_version}, parity max diff ${data.parity_max_abs_diff.toExponential(2)}, CPU ${data.cpu_latency_ms ? data.cpu_latency_ms.toFixed(1) : '?'} ms/frame)`
+                        : '';
+                    inferenceStatus.value = "ONNX export succeeded!" + extra;
+                    await fetchExperiments();
+                    const updated = experiments.value.find(e => e.name === expName);
+                    if (updated) selectedExperiment.value = updated;
                 }
             } catch (e) {
                 console.error(e);
@@ -2182,13 +2288,19 @@ createApp({
             const gtCurFromData = data.ground_truth.curvatures;
             const predCurFromData = data.predictions.curvatures;
 
-            // Generate bins based on combined range or fixed range?
-            // Fixed range is safer for comparison
-            const velHistGT = createHistogramData(gtVelFromData, 50, -0.1, 2.1);
-            const velHistPred = createHistogramData(predVelFromData, 50, -0.1, 2.1); // Use same labels/bins
-
-            const curHistGT = createHistogramData(gtCurFromData, 50, -1.1, 1.1);
-            const curHistPred = createHistogramData(predCurFromData, 50, -1.1, 1.1);
+            const combinedRange = (a, b, defaultMin, defaultMax) => {
+                let mn = defaultMin, mx = defaultMax;
+                for (let i = 0; i < a.length; i++) { if (a[i] < mn) mn = a[i]; if (a[i] > mx) mx = a[i]; }
+                for (let i = 0; i < b.length; i++) { if (b[i] < mn) mn = b[i]; if (b[i] > mx) mx = b[i]; }
+                const pad = 0.05 * (mx - mn || 1);
+                return [mn === defaultMin ? mn : mn - pad, mx === defaultMax ? mx : mx + pad];
+            };
+            const [velMin, velMax] = combinedRange(gtVelFromData, predVelFromData, -0.2, 2.2);
+            const [curMin, curMax] = combinedRange(gtCurFromData, predCurFromData, -1.5, 1.5);
+            const velHistGT = createHistogramData(gtVelFromData, 50, velMin, velMax);
+            const velHistPred = createHistogramData(predVelFromData, 50, velMin, velMax);
+            const curHistGT = createHistogramData(gtCurFromData, 50, curMin, curMax);
+            const curHistPred = createHistogramData(predCurFromData, 50, curMin, curMax);
 
             const commonOptions = {
                 responsive: true,
@@ -2401,6 +2513,15 @@ createApp({
                     // Advance
                     if (currentSampleIndex.value < vizSamples.value.length - 1) {
                         currentSampleIndex.value++;
+                    } else if (autoPlayViz.value && datasetBags.value.length > 1) {
+                        const curIdx = datasetBags.value.indexOf(currentVizBag.value);
+                        if (curIdx >= 0 && curIdx + 1 < datasetBags.value.length) {
+                            currentVizBag.value = datasetBags.value[curIdx + 1];
+                            currentSampleIndex.value = 0;
+                        } else {
+                            isVizPlaying.value = false;
+                            vizStatus.value = "End";
+                        }
                     } else {
                         // End of bag
                         isVizPlaying.value = false;
@@ -2653,7 +2774,6 @@ createApp({
             persistCache,
             cacheSizeMB,
             clearCache,
-            clearCache,
             formattedCurrentTime,
             tags,
             allTags,
@@ -2737,7 +2857,9 @@ createApp({
             processingCurrent,
             existingProcessing,
             startProcessing,
+            processAllBags,
             reprocessAll,
+            cancelBatchProcessing,
             cancelProcessing,
             currentBagProcessedList,
             startPreview,
@@ -2789,21 +2911,7 @@ createApp({
             clearFilters,
             selectAllVisible,
             deselectAllVisible,
-            duplicateDataset,
-            generationProgress,
-            loadingDataset,
-            datasetStats,
-            enrichedProcessedBags,
-            filteredProcessedBags,
-            filterResolution,
-            filterChannels,
-            filterCanny,
-            filterDepth,
-            filterTags,
-            availableResolutions,
-            clearFilters,
-            selectAllVisible,
-            deselectAllVisible,
+            toggleProcessedBagSelection,
             duplicateDataset,
             generationProgress,
             loadingDataset,
